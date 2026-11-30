@@ -39,6 +39,7 @@ static class Native
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
     [DllImport("user32.dll")] public static extern IntPtr SetParent(IntPtr child, IntPtr parent);
+    [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr h);
     [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
     [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr h, int i, int v);
     [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr h);
@@ -220,6 +221,16 @@ class Widget : Form
     }
     public IntPtr ParentWnd;
     protected override bool ShowWithoutActivation { get { return true; } }
+    // cada vez que WinForms (re)crea el handle la ventana nace de nivel superior: acoplarla a la barra
+    // antes de que llegue a mostrarse, para que nunca aparezca en coordenadas de pantalla
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        if (ParentWnd == IntPtr.Zero) return;
+        int st = Native.GetWindowLong(Handle, -16);
+        Native.SetWindowLong(Handle, -16, (st & ~unchecked((int)0x80000000)) | 0x40000000 | 0x10000000);
+        Native.SetParent(Handle, ParentWnd);
+    }
     protected override CreateParams CreateParams
     {
         get
@@ -323,11 +334,8 @@ class App : ApplicationContext
             if (hit.Name != tipText) ShowPanel(hit);
         };
         form.MouseLeave += (s, e) => HidePanel();
+        var h = form.Handle;   // crea el handle; OnHandleCreated lo acopla a la barra (ventana hija) antes de mostrarlo
         form.Show();
-        // convertir en ventana hija de la barra: sigue su orden Z, se oculta y aparece con ella
-        int st = Native.GetWindowLong(form.Handle, -16);
-        Native.SetWindowLong(form.Handle, -16, (st & ~unchecked((int)0x80000000)) | 0x40000000 | 0x10000000);
-        Native.SetParent(form.Handle, tray);
         attached = tray;
         return true;
     }
@@ -905,6 +913,7 @@ class App : ApplicationContext
         var sz = new Native.SIZE { cx = width, cy = height };
         var src = new Native.POINT();
         var bl = new Native.BLEND { op = 0, flags = 0, alpha = 255, format = 1 };
+        if (Native.GetParent(form.Handle) != attached) { form.Hide(); placed = false; return; }   // jamas mostrar fuera de la barra
         if (!form.Visible) form.Show();
         Native.UpdateLayeredWindow(form.Handle, screen, ref pt, ref sz, mem, ref src, 0, ref bl, 2);
         lastX = pt.x;
@@ -921,6 +930,11 @@ class App : ApplicationContext
         if (tray == IntPtr.Zero) return;
         Native.RECT tb; Native.GetWindowRect(tray, out tb);
         // el explorador se reinicio o la barra cambio de tamano: redibujar
+        // si el widget dejo de ser hijo de la barra (handle recreado) NUNCA dibujarlo: se ocultaria y se recrea acoplado
+        if (form != null && !form.IsDisposed && form.IsHandleCreated && Native.GetParent(form.Handle) != tray)
+        {
+            form.Hide(); placed = false; attached = IntPtr.Zero; Render(current); return;
+        }
         if (tray != attached || width == 0 || tb.bottom - tb.top != height) { Render(current); return; }
         if (!placed) { Commit(); return; }
         Native.POINT pt;
