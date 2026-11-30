@@ -61,7 +61,7 @@ or directly:
   (some Logitech, Razer, SteelSeries, Corsair…) will not appear.
 - Bluetooth LE devices report their battery when it changes, not on request; the value shown is the last one they reported.
 - Designed for Windows 11 (centered taskbar). Windows 10 may need position tweaks.
-- Primary monitor only.
+- Multi-monitor: the widget appears on every taskbar. On secondary monitors (Windows 11) the clock width is estimated, so the position may be a few pixels off.
 
 ## License
 

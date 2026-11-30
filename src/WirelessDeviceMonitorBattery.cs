@@ -14,8 +14,8 @@ using System.Reflection;
 [assembly: AssemblyTitle("Wireless Device Monitor Battery")]
 [assembly: AssemblyProduct("Wireless Device Monitor Battery")]
 [assembly: AssemblyDescription("Battery level of your Bluetooth devices on the Windows taskbar")]
-[assembly: AssemblyVersion("1.0.5.0")]
-[assembly: AssemblyFileVersion("1.0.5.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 static class Native
 {
@@ -33,9 +33,19 @@ static class Native
     [DllImport("kernel32.dll")] public static extern bool SetProcessWorkingSetSize(IntPtr p, IntPtr min, IntPtr max);
     [DllImport("kernel32.dll")] public static extern IntPtr GetCurrentProcess();
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
+    // Per-Monitor V2 (Windows 10 1703+): coordenadas en pixeles fisicos en TODOS los monitores aunque tengan distinto
+    // escalado. Con la consciencia "de sistema" Windows virtualiza los monitores con otro DPI y el widget se descoloca.
+    public static void EnableDpiAwareness()
+    {
+        try { if (SetProcessDpiAwarenessContext((IntPtr)(-4))) return; } catch { }
+        SetProcessDPIAware();
+    }
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
     [DllImport("user32.dll")] public static extern IntPtr SetParent(IntPtr child, IntPtr parent);
@@ -187,7 +197,24 @@ class Item
     public string Name, Id, Mac, Link;
     public int Pct, Kind;
     public bool Connected = true, Charging;
-    public float X0, X1;
+}
+
+// una barra de tareas (la del monitor principal o la de un monitor secundario) con su propio widget
+class Bar
+{
+    public IntPtr Tray;
+    public Widget Form;
+    public IntPtr Bmp = IntPtr.Zero;
+    public int Width, Height, LastX = int.MinValue;
+    public float Trail;
+    public bool Primary, Placed;
+    public volatile bool Dead;
+    public List<Item> Items = new List<Item>();
+    public float[] X0 = new float[0], X1 = new float[0];   // zona de cada dispositivo dentro del bitmap de ESTA barra
+    // medicion de la bandeja (solo la barra principal de Windows 11 la necesita, ver TrayLeft)
+    public int UiaLeft = int.MinValue, UiaFor = int.MinValue;
+    public volatile bool Probing;
+    public DateTime AttachTime = DateTime.UtcNow;
 }
 
 // panel flotante (ventana independiente, transparente, siempre encima, sin robar foco)
@@ -246,9 +273,8 @@ class App : ApplicationContext
     static readonly Native.DEVPROPKEY FriendlyName = new Native.DEVPROPKEY { fmtid = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), pid = 14 };
     static readonly Native.DEVPROPKEY DeviceDesc = new Native.DEVPROPKEY { fmtid = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), pid = 2 };
 
-    Widget form;
-    IntPtr attached = IntPtr.Zero;
-    float trail;
+    readonly List<Bar> bars = new List<Bar>();   // una por barra de tareas (monitor)
+    Bar hoverBar;                                // barra sobre la que se muestra el panel
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     readonly ContextMenuStrip menu = new ContextMenuStrip();
     List<Item> current = new List<Item>();
@@ -258,8 +284,7 @@ class App : ApplicationContext
     int panelW, panelH, panelX, panelY, fadeAlpha;
     readonly System.Windows.Forms.Timer fade = new System.Windows.Forms.Timer();
     DateTime lastRefresh = DateTime.MinValue;
-    IntPtr hbmp = IntPtr.Zero;
-    int width, height, ticks;
+    int ticks;
 
     // idioma: el de Windows (es -> espanol, resto -> ingles); se puede forzar con  --lang es|en
     static bool ES = System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "es";
@@ -272,7 +297,7 @@ class App : ApplicationContext
         {
             int minX; long hwnd;
             if (!long.TryParse(args[1], out hwnd) || !int.TryParse(args[2], out minX)) return;
-            Native.SetProcessDPIAware();
+            Native.EnableDpiAwareness();
             try { Console.Out.Write(TrayProbe.Left((IntPtr)hwnd, minX)); } catch { }
             return;
         }
@@ -282,7 +307,7 @@ class App : ApplicationContext
         using (var m = new Mutex(true, "WirelessDeviceMonitorBattery_single", out created))
         {
             if (!created) return;
-            Native.SetProcessDPIAware();
+            Native.EnableDpiAwareness();
             System.Runtime.GCSettings.LatencyMode = System.Runtime.GCLatencyMode.Batch;
             Application.EnableVisualStyles();
             try { Application.Run(new App()); }
@@ -310,31 +335,49 @@ class App : ApplicationContext
         Refresh();
     }
 
-    // crea (o recrea, si el explorador se reinicia) el widget como hijo de la barra de tareas
-    bool Attach()
+    // barras de tareas vivas: la principal (Shell_TrayWnd) y las de los monitores secundarios (Shell_SecondaryTrayWnd)
+    static List<IntPtr> LiveTrays()
     {
-        IntPtr tray = Native.FindWindow("Shell_TrayWnd", null);
-        if (tray == IntPtr.Zero) return false;
-        if (form != null && tray == attached && !form.IsDisposed) return true;
-        if (form != null) { try { form.Dispose(); } catch { } }
-        // barra nueva (arranque o reinicio del explorador): olvidar la medicion anterior y volver a la fase de arranque
-        uiaLeft = uiaFor = int.MinValue;
-        attachTime = DateTime.UtcNow;
-        placed = false;
-        form = new Widget { ParentWnd = tray };
-        form.ContextMenuStrip = menu;
-        form.MouseMove += (s, e) =>
+        var l = new List<IntPtr>();
+        IntPtr p = Native.FindWindow("Shell_TrayWnd", null);
+        if (p != IntPtr.Zero) l.Add(p);
+        IntPtr s = IntPtr.Zero;
+        while ((s = Native.FindWindowEx(IntPtr.Zero, s, "Shell_SecondaryTrayWnd", null)) != IntPtr.Zero)
+            if (Native.IsWindowVisible(s)) l.Add(s);
+        return l;
+    }
+
+    // devuelve la barra de esa ventana, creando su widget (hijo de la barra de tareas) si hace falta.
+    // Un handle nuevo (arranque, reinicio del explorador, monitor conectado) es siempre una barra nueva.
+    Bar Attach(IntPtr tray)
+    {
+        Bar bar = bars.Find(b => b.Tray == tray);
+        if (bar != null && bar.Form != null && !bar.Form.IsDisposed) return bar;
+        if (bar != null) RemoveBar(bar);
+        bar = new Bar { Tray = tray, Primary = tray == Native.FindWindow("Shell_TrayWnd", null) };
+        var w = bar.Form = new Widget { ParentWnd = tray };
+        w.ContextMenuStrip = menu;
+        w.MouseMove += (s, e) =>
         {
-            Item hit = null;
-            foreach (var it in current) if (e.X >= it.X0 && e.X < it.X1) hit = it;
-            if (hit == null) { HidePanel(); return; }
-            if (hit.Name != tipText) ShowPanel(hit);
+            int hit = -1;
+            for (int i = 0; i < bar.Items.Count && i < bar.X0.Length; i++) if (e.X >= bar.X0[i] && e.X < bar.X1[i]) hit = i;
+            if (hit < 0) { HidePanel(); return; }
+            if (bar.Items[hit].Name != tipText || hoverBar != bar) ShowPanel(bar, hit);
         };
-        form.MouseLeave += (s, e) => HidePanel();
-        form.Show();
-        form.AttachToParent();
-        attached = tray;
-        return true;
+        w.MouseLeave += (s, e) => HidePanel();
+        w.Show();
+        w.AttachToParent();
+        bars.Add(bar);
+        return bar;
+    }
+
+    void RemoveBar(Bar bar)
+    {
+        bar.Dead = true;
+        if (hoverBar == bar) HidePanel();
+        bars.Remove(bar);
+        if (bar.Form != null) { try { bar.Form.Dispose(); } catch { } }
+        if (bar.Bmp != IntPtr.Zero) { Native.DeleteObject(bar.Bmp); bar.Bmp = IntPtr.Zero; }
     }
 
     void Exit()
@@ -342,8 +385,7 @@ class App : ApplicationContext
         timer.Stop();
         HidePanel();
         if (panel != null) panel.Close();
-        if (form != null) form.Close();
-        if (hbmp != IntPtr.Zero) Native.DeleteObject(hbmp);
+        foreach (var bar in bars.ToArray()) RemoveBar(bar);
         ExitThread();
     }
 
@@ -575,16 +617,25 @@ class App : ApplicationContext
         return p;
     }
 
+    // dibuja el widget en todas las barras de tareas (una por monitor)
     void Render(List<Item> items)
     {
-        if (hbmp != IntPtr.Zero) { Native.DeleteObject(hbmp); hbmp = IntPtr.Zero; }
-        width = 0;
         current = items;
-        if (!Attach()) return;
-        if (items.Count == 0) { form.Hide(); return; }
+        var live = LiveTrays();
+        foreach (var b in bars.ToArray()) if (!live.Contains(b.Tray) || !Native.IsWindow(b.Tray)) RemoveBar(b);
+        foreach (var t in live) RenderBar(Attach(t), items);
+    }
+
+    void RenderBar(Bar bar, List<Item> items)
+    {
+        if (bar.Bmp != IntPtr.Zero) { Native.DeleteObject(bar.Bmp); bar.Bmp = IntPtr.Zero; }
+        bar.Width = 0;
+        bar.Placed = false;
+        bar.Items = items;
+        if (items.Count == 0) { bar.Form.Hide(); return; }
 
         Native.RECT tb;
-        Native.GetWindowRect(Native.FindWindow("Shell_TrayWnd", null), out tb);
+        Native.GetWindowRect(bar.Tray, out tb);
         int h = Math.Max(24, tb.bottom - tb.top);
         float glyph = h * 0.5f, fs = h * 0.3f, gap = h * 0.2f, pad = h * 0.12f;
         bool light = LightTheme();
@@ -601,23 +652,24 @@ class App : ApplicationContext
             tws.Add(tp.GetBounds().Width); iws.Add(ip.GetBounds().Width);
             total += tws[tws.Count - 1] + gapTI + iws[iws.Count - 1] + gapItems;
         }
-        width = (int)Math.Ceiling(total);
-        height = h;
-        trail = gapItems;
+        int width = (int)Math.Ceiling(total);
+        bar.Height = h;
+        bar.Trail = gapItems;
+        bar.X0 = new float[items.Count]; bar.X1 = new float[items.Count];
 
-        using (var bmp = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+        using (var bmp = new Bitmap(width, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
         using (var g = Graphics.FromImage(bmp))
         {
             g.Clear(Color.FromArgb(1, 0, 0, 0)); // casi transparente: capta el clic derecho
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            float x = pad, cy = height / 2f;
+            float x = pad, cy = h / 2f;
             for (int i = 0; i < items.Count; i++)
             {
                 var it = items[i];
                 float itemW = tws[i] + gapTI + iws[i];
-                it.X0 = x - gapItems * 0.3f;
-                it.X1 = x + itemW + gapItems * 0.5f;
+                bar.X0[i] = x - gapItems * 0.3f;
+                bar.X1[i] = x + itemW + gapItems * 0.5f;
                 // mismos colores de nivel que el panel (versiones mas oscuras en tema claro)
                 Color pc;
                 if (!it.Connected) pc = light ? Color.FromArgb(110, 120, 135) : Dim;
@@ -634,10 +686,11 @@ class App : ApplicationContext
                 tps[i].Dispose(); ips[i].Dispose();
                 x += itemW + gapItems;
             }
-            hbmp = bmp.GetHbitmap(Color.FromArgb(0));
+            bar.Bmp = bmp.GetHbitmap(Color.FromArgb(0));
+            bar.Width = width;
         }
 
-        Commit();
+        Commit(bar);
     }
 
     // ---------- panel cyberpunk ----------
@@ -764,7 +817,6 @@ class App : ApplicationContext
     }
 
     bool dirty, trimPending;
-    int lastX = int.MinValue;
 
     // lectura ligera de un solo dispositivo (sin redibujar el widget)
     void UpdateItem(Item it)
@@ -786,27 +838,29 @@ class App : ApplicationContext
     // seguridad: si el cursor ya no esta sobre el widget, ocultar el panel
     void CheckHover()
     {
-        if (panel == null || panel.IsDisposed || !panel.Visible || form == null) return;
-        Native.RECT wr; Native.GetWindowRect(form.Handle, out wr);
+        if (panel == null || panel.IsDisposed || !panel.Visible || hoverBar == null || hoverBar.Form == null || hoverBar.Form.IsDisposed) return;
+        Native.RECT wr; Native.GetWindowRect(hoverBar.Form.Handle, out wr);
         var p = Control.MousePosition;
         if (p.X < wr.left || p.X >= wr.right || p.Y < wr.top || p.Y >= wr.bottom) HidePanel();
     }
 
-    void ShowPanel(Item it)
+    void ShowPanel(Bar bar, int idx)
     {
+        Item it = bar.Items[idx];
         if ((DateTime.Now - lastRefresh).TotalSeconds > 60) { UpdateItem(it); lastRefresh = DateTime.Now; }
         tipText = it.Name;
-        float s = Math.Max(0.8f, height / 48f);
+        hoverBar = bar;
+        float s = Math.Max(0.8f, bar.Height / 48f);
         Bitmap bmp = DrawPanel(it, s);
         if (panelBmp != IntPtr.Zero) Native.DeleteObject(panelBmp);
         panelW = bmp.Width; panelH = bmp.Height;
         panelBmp = bmp.GetHbitmap(Color.FromArgb(0));
         bmp.Dispose();
 
-        Native.RECT wr; Native.GetWindowRect(form.Handle, out wr);
-        int cx = wr.left + (int)((it.X0 + it.X1) / 2);
-        int sw = Screen.PrimaryScreen.Bounds.Width;
-        panelX = Math.Max(4, Math.Min(sw - panelW - 4, cx - panelW / 2));
+        Native.RECT wr; Native.GetWindowRect(bar.Form.Handle, out wr);
+        int cx = wr.left + (int)((bar.X0[idx] + bar.X1[idx]) / 2);
+        var scr = Screen.FromPoint(new Point(cx, wr.top)).Bounds;   // el monitor donde esta ESTA barra
+        panelX = Math.Max(scr.Left + 4, Math.Min(scr.Right - panelW - 4, cx - panelW / 2));
         panelY = wr.top - panelH + (int)(6 * s);
 
         if (panel == null || panel.IsDisposed) panel = new Panel();
@@ -844,6 +898,7 @@ class App : ApplicationContext
     void HidePanel()
     {
         tipText = null;
+        hoverBar = null;
         fade.Stop();
         if (panel != null && !panel.IsDisposed && panel.Visible) panel.Hide();
         if (panelBmp != IntPtr.Zero) { Native.DeleteObject(panelBmp); panelBmp = IntPtr.Zero; trimPending = true; }
@@ -854,18 +909,14 @@ class App : ApplicationContext
     // actualiza tarde), asi que el widget quedaba lejos de los iconos. La fuente fiable es la posicion real de los
     // iconos de la bandeja (UI Automation, en un hilo aparte para no bloquear la interfaz). Mientras no se conozca
     // ese dato el widget permanece oculto en vez de colocarse a ojo.
-    int uiaLeft = int.MinValue;     // borde izquierdo real de la bandeja (UIA); int.MinValue = aun desconocido
-    int uiaFor = int.MinValue;      // borde de TrayNotifyWnd en el momento de esa medicion
-    volatile bool probing;
-    DateTime attachTime = DateTime.UtcNow;
-    bool placed;                    // el widget ya esta dibujado en su sitio
-
+    // (el estado de la medicion vive en cada Bar: UiaLeft, UiaFor, Probing, AttachTime)
     static readonly TimeSpan Settle = TimeSpan.FromMinutes(10);   // fase de arranque: se mide cada segundo
     static readonly TimeSpan Grace = TimeSpan.FromSeconds(45);    // si UIA no responde, se usa TrayNotifyWnd pasado este tiempo
 
-    void StartProbe(IntPtr tray, int minX, int hw)
+    void StartProbe(Bar bar, int minX, int hw)
     {
-        probing = true;
+        IntPtr tray = bar.Tray;
+        bar.Probing = true;
         ThreadPool.QueueUserWorkItem(delegate
         {
             // proceso auxiliar efimero: asi UI Automation (decenas de MB) nunca se carga en el proceso del widget
@@ -882,19 +933,37 @@ class App : ApplicationContext
                 }
             }
             catch { }
-            if (tray == attached)
+            if (!bar.Dead)
             {
-                if (l != int.MinValue) uiaLeft = l;
-                uiaFor = hw;
+                if (l != int.MinValue) bar.UiaLeft = l;
+                bar.UiaFor = hw;
             }
-            probing = false;
+            bar.Probing = false;
         });
     }
 
+    // Monitores secundarios: no tienen iconos de bandeja, solo el reloj (y el boton de mostrar escritorio) en el
+    // extremo derecho. Se usa el borde del reloj si Windows lo expone como ventana (Windows 10) y, si no (Windows 11
+    // lo dibuja con XAML), se estima su ancho a partir de la altura de la barra.
+    static bool SecondaryLeft(IntPtr tray, out int left)
+    {
+        Native.RECT tb, r; Native.GetWindowRect(tray, out tb);
+        foreach (var cls in new[] { "TrayNotifyWnd", "ClockButton" })
+        {
+            IntPtr c = Native.FindWindowEx(tray, IntPtr.Zero, cls, null);
+            if (c != IntPtr.Zero && Native.GetWindowRect(c, out r) && r.right - r.left >= 24 && r.left > tb.left && r.right <= tb.right + 2)
+            { left = r.left; return true; }
+        }
+        left = tb.right - (int)((tb.bottom - tb.top) * 2.2f);
+        return true;
+    }
+
     // borde izquierdo de la zona de notificaciones (px de pantalla); false si aun no es fiable
-    bool TrayLeft(IntPtr tray, out int left)
+    bool TrayLeft(Bar bar, out int left)
     {
         left = 0;
+        IntPtr tray = bar.Tray;
+        if (!bar.Primary) return SecondaryLeft(tray, out left);
         Native.RECT tb; Native.GetWindowRect(tray, out tb);
         int hw = int.MinValue;
         IntPtr notify = Native.FindWindowEx(tray, IntPtr.Zero, "TrayNotifyWnd", null);
@@ -909,45 +978,45 @@ class App : ApplicationContext
         }
 
         // Windows 11: medir con UIA durante el arranque, cuando cambia TrayNotifyWnd y cada minuto por seguridad
-        TimeSpan age = DateTime.UtcNow - attachTime;
-        if (!probing && (age < Settle || hw != uiaFor || ticks % 60 == 0)) StartProbe(tray, tb.left + (tb.right - tb.left) / 2, hw);
-        if (uiaLeft != int.MinValue) { left = uiaLeft; return true; }
+        TimeSpan age = DateTime.UtcNow - bar.AttachTime;
+        if (!bar.Probing && (age < Settle || hw != bar.UiaFor || ticks % 60 == 0)) StartProbe(bar, tb.left + (tb.right - tb.left) / 2, hw);
+        if (bar.UiaLeft != int.MinValue) { left = bar.UiaLeft; return true; }
         if (age > Grace && hw != int.MinValue) { left = hw; return true; }
         return false;
     }
 
     // posicion relativa a la barra de tareas (el widget es su ventana hija)
-    bool Position(IntPtr tray, out Native.POINT pt)
+    bool Position(Bar bar, out Native.POINT pt)
     {
         pt = new Native.POINT();
         int left;
-        if (!TrayLeft(tray, out left)) return false;
-        Native.RECT tb; Native.GetWindowRect(tray, out tb);
-        pt.x = left - tb.left - width + (int)trail - 8;
+        if (!TrayLeft(bar, out left)) return false;
+        Native.RECT tb; Native.GetWindowRect(bar.Tray, out tb);
+        pt.x = left - tb.left - bar.Width + (int)bar.Trail - 8;
         pt.y = 0;
         return true;
     }
 
     // dibuja el widget en su posicion; si la bandeja aun no esta lista lo deja oculto y Place() lo reintenta
-    void Commit()
+    void Commit(Bar bar)
     {
         Native.POINT pt;
-        if (hbmp == IntPtr.Zero || !Position(attached, out pt))
+        if (bar.Bmp == IntPtr.Zero || !Position(bar, out pt))
         {
-            if (form != null && form.Visible) form.Hide();
-            placed = false;
+            if (bar.Form.Visible) bar.Form.Hide();
+            bar.Placed = false;
             return;
         }
+        if (Native.GetParent(bar.Form.Handle) != bar.Tray) { bar.Form.Hide(); bar.Placed = false; return; }   // jamas mostrar fuera de la barra
         IntPtr screen = Native.GetDC(IntPtr.Zero), mem = Native.CreateCompatibleDC(screen);
-        IntPtr old = Native.SelectObject(mem, hbmp);
-        var sz = new Native.SIZE { cx = width, cy = height };
+        IntPtr old = Native.SelectObject(mem, bar.Bmp);
+        var sz = new Native.SIZE { cx = bar.Width, cy = bar.Height };
         var src = new Native.POINT();
         var bl = new Native.BLEND { op = 0, flags = 0, alpha = 255, format = 1 };
-        if (Native.GetParent(form.Handle) != attached) { form.Hide(); placed = false; return; }   // jamas mostrar fuera de la barra
-        if (!form.Visible) form.Show();
-        Native.UpdateLayeredWindow(form.Handle, screen, ref pt, ref sz, mem, ref src, 0, ref bl, 2);
-        lastX = pt.x;
-        placed = true;
+        if (!bar.Form.Visible) bar.Form.Show();
+        Native.UpdateLayeredWindow(bar.Form.Handle, screen, ref pt, ref sz, mem, ref src, 0, ref bl, 2);
+        bar.LastX = pt.x;
+        bar.Placed = true;
         Native.SelectObject(mem, old);
         Native.DeleteDC(mem);
         Native.ReleaseDC(IntPtr.Zero, screen);
@@ -956,22 +1025,30 @@ class App : ApplicationContext
     void Place()
     {
         if (current.Count == 0) return;
-        IntPtr tray = Native.FindWindow("Shell_TrayWnd", null);
-        if (tray == IntPtr.Zero) return;
-        Native.RECT tb; Native.GetWindowRect(tray, out tb);
-        // el explorador se reinicio o la barra cambio de tamano: redibujar
-        // si el widget dejo de ser hijo de la barra (handle recreado) NUNCA dibujarlo: se ocultaria y se recrea acoplado
-        if (form != null && !form.IsDisposed && form.IsHandleCreated && Native.GetParent(form.Handle) != tray)
+        // monitores conectados/desconectados, barra secundaria activada/desactivada o explorador reiniciado
+        var live = LiveTrays();
+        bool changed = live.Count != bars.Count;
+        foreach (var t in live) if (!bars.Exists(b => b.Tray == t)) changed = true;
+        if (changed) { Render(current); return; }
+        foreach (var bar in bars.ToArray()) { if (!bar.Dead) PlaceBar(bar); }
+    }
+
+    void PlaceBar(Bar bar)
+    {
+        Native.RECT tb; Native.GetWindowRect(bar.Tray, out tb);
+        // si el widget dejo de ser hijo de la barra (handle recreado) NUNCA dibujarlo: se descarta y se recrea acoplado
+        if (bar.Form == null || bar.Form.IsDisposed || (bar.Form.IsHandleCreated && Native.GetParent(bar.Form.Handle) != bar.Tray))
         {
-            form.Hide(); placed = false; attached = IntPtr.Zero; Render(current); return;
+            RemoveBar(bar); Render(current); return;
         }
-        if (tray != attached || width == 0 || tb.bottom - tb.top != height) { Render(current); return; }
-        if (!placed) { Commit(); return; }
+        // la barra cambio de tamano (p. ej. otro DPI): redibujar solo esa
+        if (bar.Width == 0 || tb.bottom - tb.top != bar.Height) { RenderBar(bar, current); return; }
+        if (!bar.Placed) { Commit(bar); return; }
         Native.POINT pt;
-        if (!Position(tray, out pt)) { Commit(); return; }
+        if (!Position(bar, out pt)) { Commit(bar); return; }
         // solo tocar la ventana si algo cambio (mover) o si algo se puso por encima (z-order)
-        if (pt.x != lastX) { Native.MoveLayered(form.Handle, IntPtr.Zero, ref pt, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0, IntPtr.Zero, 0); lastX = pt.x; }
-        if (Native.GetWindow(form.Handle, 3) != IntPtr.Zero) // GW_HWNDPREV: hay algo encima
-            Native.SetWindowPos(form.Handle, IntPtr.Zero, 0, 0, 0, 0, 0x13); // HWND_TOP entre los hijos de la barra
+        if (pt.x != bar.LastX) { Native.MoveLayered(bar.Form.Handle, IntPtr.Zero, ref pt, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0, IntPtr.Zero, 0); bar.LastX = pt.x; }
+        if (Native.GetWindow(bar.Form.Handle, 3) != IntPtr.Zero) // GW_HWNDPREV: hay algo encima
+            Native.SetWindowPos(bar.Form.Handle, IntPtr.Zero, 0, 0, 0, 0, 0x13); // HWND_TOP entre los hijos de la barra
     }
 }

@@ -61,7 +61,7 @@ o directamente:
   (algunos Logitech, Razer, SteelSeries, Corsair…) no se muestran.
 - Los dispositivos Bluetooth LE informan de su batería cuando cambia, no a petición; el valor mostrado es el último que reportaron.
 - Pensado para Windows 11 (barra de tareas centrada). En Windows 10 puede requerir ajustes de posición.
-- Solo el monitor principal.
+- Multi-monitor: el widget aparece en todas las barras de tareas. En monitores secundarios (Windows 11) el ancho del reloj se estima, así que la posición puede variar unos píxeles.
 
 ## Licencia
 
