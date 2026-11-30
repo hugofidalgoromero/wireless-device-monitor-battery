@@ -14,8 +14,8 @@ using System.Reflection;
 [assembly: AssemblyTitle("Wireless Device Monitor Battery")]
 [assembly: AssemblyProduct("Wireless Device Monitor Battery")]
 [assembly: AssemblyDescription("Battery level of your Bluetooth devices on the Windows taskbar")]
-[assembly: AssemblyVersion("1.0.2.0")]
-[assembly: AssemblyFileVersion("1.0.2.0")]
+[assembly: AssemblyVersion("1.0.5.0")]
+[assembly: AssemblyFileVersion("1.0.5.0")]
 
 static class Native
 {
@@ -385,11 +385,37 @@ class App : ApplicationContext
         return -1;
     }
 
-    static string MacFromId(string id)
+    // MAC "cruda" (12 hex) de un id: BTHENUM\DEV_xxxxxxxxxxxx o BTHENUM\{uuid}_...\7&..&0&xxxxxxxxxxxx_C00000000
+    static string RawMac(string id)
     {
         int i = id.IndexOf("DEV_", StringComparison.OrdinalIgnoreCase);
-        if (i < 0 || id.Length < i + 16) return "—";
-        string m = id.Substring(i + 4, 12).ToUpperInvariant();
+        if (i >= 0 && id.Length >= i + 16) return id.Substring(i + 4, 12).ToUpperInvariant();
+        var m = System.Text.RegularExpressions.Regex.Match(id, @"&([0-9A-Fa-f]{12})_C[0-9A-Fa-f]{8}$");
+        return m.Success ? m.Groups[1].Value.ToUpperInvariant() : null;
+    }
+
+    // Los subnodos de servicio (Hands-Free AG, A2DP...) tienen la bateria pero IsConnected=False;
+    // el estado real de conexion esta en el nodo padre DEV_<MAC>.
+    static bool? ParentConnected(string id)
+    {
+        string mac = RawMac(id);
+        if (mac == null) return null;
+        foreach (var pre in new[] { "BTHENUM", "BTHLE" })
+            foreach (var pid in Ids(pre))
+            {
+                if (pid.IndexOf("DEV_" + mac, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                uint pi;
+                if (Native.CM_Locate_DevNodeW(out pi, pid, 0) != 0) continue;
+                var c = Prop(pi, IsConnected);
+                if (c != null && c.Length > 0 && c[0] != 0) return true;
+            }
+        return false;
+    }
+
+    static string MacFromId(string id)
+    {
+        string m = RawMac(id);
+        if (m == null) return "—";
         var sb = new StringBuilder();
         for (int k = 0; k < 12; k += 2) { if (k > 0) sb.Append(':'); sb.Append(m, k, 2); }
         return sb.ToString();
@@ -433,6 +459,7 @@ class App : ApplicationContext
             item.Kind = k >= 0 ? k : Kind(name);
             item.Link = id.StartsWith("BTHLE", StringComparison.OrdinalIgnoreCase) ? "Bluetooth LE" : "Bluetooth";
             var cn = Prop(inst, IsConnected); if (cn != null && cn.Length > 0) item.Connected = cn[0] != 0;
+            if (!item.Connected) { var pc = ParentConnected(id); if (pc.HasValue) item.Connected = pc.Value; }
             var ch = Prop(inst, Charging); if (ch != null && ch.Length > 0) item.Charging = ch[0] != 0;
             items.Add(item);
         }
@@ -484,10 +511,10 @@ class App : ApplicationContext
             }
             else if (kind == 3)
             {   // auriculares: diadema y dos almohadillas
-                g.DrawArc(pen, 3.6f, 2.6f, 16.8f, 16.8f, 180, 180);
-                g.DrawLine(pen, 3.6f, 11f, 3.6f, 14.5f); g.DrawLine(pen, 20.4f, 11f, 20.4f, 14.5f);
-                using (var p = Round(1.8f, 13.4f, 5.2f, 8.2f, 2.3f)) g.FillPath(br, p);
-                using (var p = Round(17f, 13.4f, 5.2f, 8.2f, 2.3f)) g.FillPath(br, p);
+                g.DrawArc(pen, 4.8f, 3.4f, 14.4f, 14.4f, 180, 180);
+                g.DrawLine(pen, 4.8f, 10.6f, 4.8f, 13.6f); g.DrawLine(pen, 19.2f, 10.6f, 19.2f, 13.6f);
+                using (var p = Round(3.4f, 12.6f, 4.2f, 7f, 1.9f)) g.FillPath(br, p);
+                using (var p = Round(16.4f, 12.6f, 4.2f, 7f, 1.9f)) g.FillPath(br, p);
             }
             else if (kind == 2)
             {   // teclado: marco, dos filas de teclas y barra espaciadora
@@ -746,7 +773,13 @@ class App : ApplicationContext
         if (Native.CM_Locate_DevNodeW(out inst, it.Id, 0) != 0) return;
         var b = Prop(inst, Battery);
         if (b != null && b.Length > 0 && b[0] <= 100) { if (b[0] != it.Pct) dirty = true; it.Pct = b[0]; }
-        var cn = Prop(inst, IsConnected); if (cn != null && cn.Length > 0) { bool c = cn[0] != 0; if (c != it.Connected) dirty = true; it.Connected = c; }
+        var cn = Prop(inst, IsConnected);
+        if (cn != null && cn.Length > 0)
+        {
+            bool c = cn[0] != 0;
+            if (!c) { var pc = ParentConnected(it.Id); if (pc.HasValue) c = pc.Value; }
+            if (c != it.Connected) dirty = true; it.Connected = c;
+        }
         var ch = Prop(inst, Charging); if (ch != null && ch.Length > 0) it.Charging = ch[0] != 0;
     }
 
