@@ -221,12 +221,9 @@ class Widget : Form
     }
     public IntPtr ParentWnd;
     protected override bool ShowWithoutActivation { get { return true; } }
-    // cada vez que WinForms (re)crea el handle la ventana nace de nivel superior: acoplarla a la barra
-    // antes de que llegue a mostrarse, para que nunca aparezca en coordenadas de pantalla
-    protected override void OnHandleCreated(EventArgs e)
+    // convierte la ventana en hija de la barra de tareas (sigue su orden Z, se oculta y aparece con ella)
+    public void AttachToParent()
     {
-        base.OnHandleCreated(e);
-        if (ParentWnd == IntPtr.Zero) return;
         int st = Native.GetWindowLong(Handle, -16);
         Native.SetWindowLong(Handle, -16, (st & ~unchecked((int)0x80000000)) | 0x40000000 | 0x10000000);
         Native.SetParent(Handle, ParentWnd);
@@ -334,8 +331,8 @@ class App : ApplicationContext
             if (hit.Name != tipText) ShowPanel(hit);
         };
         form.MouseLeave += (s, e) => HidePanel();
-        var h = form.Handle;   // crea el handle; OnHandleCreated lo acopla a la barra (ventana hija) antes de mostrarlo
         form.Show();
+        form.AttachToParent();
         attached = tray;
         return true;
     }
