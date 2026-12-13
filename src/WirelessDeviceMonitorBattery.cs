@@ -9,13 +9,14 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 using System.Reflection;
 
 [assembly: AssemblyTitle("Wireless Device Monitor Battery")]
 [assembly: AssemblyProduct("Wireless Device Monitor Battery")]
 [assembly: AssemblyDescription("Battery level of your Bluetooth devices on the Windows taskbar")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 static class Native
 {
@@ -192,9 +193,182 @@ static class TrayProbe
     }
 }
 
+// mandos de PlayStation (DualShock 4 / DualSense) por USB o Bluetooth: Windows no publica su bateria como propiedad
+// del dispositivo, asi que se lee del propio informe de entrada HID. Los mandos Xbox se leen por XInput.
+static class Pads
+{
+    [StructLayout(LayoutKind.Sequential)] struct Attrs { public int Size; public ushort Vid, Pid, Ver; }
+    [StructLayout(LayoutKind.Sequential)] struct Caps
+    {
+        public ushort Usage, UsagePage, InLen, OutLen, FeatLen;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 27)] public ushort[] Rest;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct XBattery { public byte Type, Level; }
+
+    [DllImport("hid.dll")] static extern void HidD_GetHidGuid(out Guid g);
+    [DllImport("hid.dll")] static extern bool HidD_GetAttributes(SafeFileHandle h, ref Attrs a);
+    [DllImport("hid.dll")] static extern bool HidD_GetFeature(SafeFileHandle h, byte[] buf, int len);
+    [DllImport("hid.dll")] static extern bool HidD_GetPreparsedData(SafeFileHandle h, out IntPtr p);
+    [DllImport("hid.dll")] static extern bool HidD_FreePreparsedData(IntPtr p);
+    [DllImport("hid.dll")] static extern int HidP_GetCaps(IntPtr p, out Caps c);
+    [DllImport("hid.dll", CharSet = CharSet.Unicode)] static extern bool HidD_GetSerialNumberString(SafeFileHandle h, StringBuilder sb, int bytes);
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Get_Device_Interface_List_SizeW(out uint len, ref Guid g, string id, uint flags);
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Get_Device_Interface_ListW(ref Guid g, string id, char[] buf, uint len, uint flags);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
+    [DllImport("xinput1_4.dll")] static extern int XInputGetBatteryInformation(int user, byte devType, out XBattery b);
+
+    // PID -> nombre (Sony, VID 054C)
+    static string SonyName(int pid)
+    {
+        switch (pid)
+        {
+            case 0x05C4: case 0x09CC: case 0x0BA0: return "DualShock 4";
+            case 0x0CE6: return "DualSense";
+            case 0x0DF2: return "DualSense Edge";
+            default: return null;
+        }
+    }
+
+    static List<string> HidPaths()
+    {
+        var l = new List<string>();
+        Guid g; HidD_GetHidGuid(out g);
+        uint len;
+        if (CM_Get_Device_Interface_List_SizeW(out len, ref g, null, 0) != 0 || len < 2) return l;
+        var buf = new char[len];
+        if (CM_Get_Device_Interface_ListW(ref g, null, buf, len, 0) != 0) return l;
+        foreach (var s in new string(buf).Split('\0'))
+        {
+            string low = s.ToLowerInvariant();
+            if (low.Contains("vid_054c") || low.Contains("vid&0002054c")) l.Add(s);
+        }
+        return l;
+    }
+
+    // lee un informe de entrada con tiempo limite (el mando envia cientos por segundo mientras esta encendido)
+    static int ReadReport(System.IO.FileStream fs, byte[] buf, int ms)
+    {
+        var ar = fs.BeginRead(buf, 0, buf.Length, null, null);
+        if (!ar.AsyncWaitHandle.WaitOne(ms)) return -1;   // quien llama cierra el handle y eso cancela la lectura
+        try { return fs.EndRead(ar); } catch { return -1; }
+    }
+
+    static SafeFileHandle Open(string path)
+    {
+        var h = CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);   // lectura/escritura, compartido, overlapped
+        if (!h.IsInvalid) return h;
+        h.Dispose();
+        return CreateFile(path, 0x80000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
+    }
+
+    // rellena nivel y carga de un mando Sony a partir de su ruta HID; false si no responde (apagado / desconectado)
+    public static bool ReadSony(Item it)
+    {
+        var h = Open(it.Hid);
+        if (h.IsInvalid) { h.Dispose(); return false; }
+        try
+        {
+            var a = new Attrs { Size = Marshal.SizeOf(typeof(Attrs)) };
+            if (!HidD_GetAttributes(h, ref a) || a.Vid != 0x054C || SonyName(a.Pid) == null) return false;
+            IntPtr pp; Caps c;
+            if (!HidD_GetPreparsedData(h, out pp)) return false;
+            try { if (HidP_GetCaps(pp, out c) != 0x110000) return false; } finally { HidD_FreePreparsedData(pp); }
+            bool sense = a.Pid == 0x0CE6 || a.Pid == 0x0DF2;
+            bool bt = c.InLen > 64;   // por Bluetooth los informes son mas largos (DS4: 547, DualSense: 78)
+            byte want = (byte)(!bt ? 0x01 : sense ? 0x31 : 0x11);
+            int off = !bt ? (sense ? 53 : 30) : (sense ? 54 : 32);
+            if (it.Name == null)   // antes de leer: cerrar el FileStream cierra tambien el handle
+            {
+                var sb = new StringBuilder(64);
+                string ser = HidD_GetSerialNumberString(h, sb, sb.Capacity * 2) ? sb.ToString() : "";
+                it.Mac = System.Text.RegularExpressions.Regex.IsMatch(ser, "^[0-9A-Fa-f]{12}$")
+                    ? System.Text.RegularExpressions.Regex.Replace(ser.ToUpperInvariant(), "(..)(?!$)", "$1:") : "—";
+                it.Link = bt ? "Bluetooth" : "USB";
+                it.Name = SonyName(a.Pid);
+            }
+            var buf = new byte[c.InLen];
+            using (var fs = new System.IO.FileStream(h, System.IO.FileAccess.Read, 1, true))
+            {
+                bool got = false;
+                for (int pass = 0; pass < 2 && !got; pass++)
+                {
+                    for (int i = 0; i < 6 && !got; i++)
+                    {
+                        int n = ReadReport(fs, buf, 400);
+                        if (n < 0) return false;
+                        got = n > off && buf[0] == want;
+                    }
+                    // por Bluetooth el mando arranca en modo basico (sin bateria); pedir su informe de calibracion
+                    // lo pasa al modo completo, igual que hacen Steam o DS4Windows
+                    if (!got && bt && pass == 0 && c.FeatLen > 0)
+                    {
+                        var f = new byte[c.FeatLen]; f[0] = (byte)(sense ? 0x05 : 0x02);
+                        HidD_GetFeature(h, f, f.Length);
+                    }
+                }
+                if (!got) return false;
+            }
+            int st = buf[off], lvl = st & 0x0F;
+            if (sense)
+            {
+                int state = st >> 4;   // 0 descargando, 1 cargando, 2 cargado
+                it.Charging = state == 1;
+                it.Pct = state == 2 ? 100 : Math.Min(100, lvl * 10 + 5);
+            }
+            else
+            {
+                bool cable = (st & 0x10) != 0;   // con cable el nivel va de 0 a 11 (11 = cargado)
+                it.Charging = cable && lvl <= 10;
+                it.Pct = cable ? Math.Min(100, lvl * 10) : Math.Min(100, lvl * 10 + 5);
+            }
+            return true;
+        }
+        catch { return false; }
+        finally { h.Dispose(); }
+    }
+
+    static readonly int[] XLevel = { 5, 25, 60, 100 };   // XInput solo da 4 niveles: vacio, bajo, medio, lleno
+
+    public static bool ReadXbox(Item it)
+    {
+        try
+        {
+            XBattery b;
+            if (XInputGetBatteryInformation(it.Pad, 0, out b) != 0) return false;
+            if (b.Type == 0 || b.Type == 1 || b.Type == 0xFF) return false;   // desconectado, con cable o desconocido
+            it.Pct = XLevel[Math.Min(3, (int)b.Level)];
+            it.Charging = false;
+            return true;
+        }
+        catch { return false; }   // sin xinput1_4.dll
+    }
+
+    public static List<Item> Read()
+    {
+        var l = new List<Item>();
+        foreach (var path in HidPaths())
+        {
+            var it = new Item { Hid = path, Kind = 4 };
+            if (!ReadSony(it) || l.Exists(x => x.Mac != "—" && x.Mac == it.Mac)) continue;
+            l.Add(it);
+        }
+        for (int i = 0; i < 4; i++)
+        {
+            var it = new Item { Name = "Xbox Controller", Kind = 4, Pad = i, Mac = "—", Link = "Xbox Wireless" };
+            if (ReadXbox(it)) l.Add(it);
+        }
+        return l;
+    }
+
+    // relectura de un mando ya conocido
+    public static bool Update(Item it) { return it.Hid != null ? ReadSony(it) : ReadXbox(it); }
+}
+
 class Item
 {
-    public string Name, Id, Mac, Link;
+    public string Name, Id, Mac, Link, Hid;   // Hid: ruta del mando (solo mandos Sony)
+    public int Pad = -1;                      // indice XInput (solo mandos Xbox)
     public int Pct, Kind;
     public bool Connected = true, Charging;
 }
@@ -424,6 +598,7 @@ class App : ApplicationContext
         if (c.Contains("mouse")) return 1;
         if (c.Contains("keyboard")) return 2;
         if (c.Contains("headset") || c.Contains("headphone") || c.Contains("audio") || c.Contains("speaker")) return 3;
+        if (c.Contains("gam") || c.Contains("joystick")) return 4;
         return -1;
     }
 
@@ -466,6 +641,7 @@ class App : ApplicationContext
     static int Kind(string name)
     {
         string n = name.ToLowerInvariant();
+        if (n.Contains("controller") || n.Contains("gamepad") || n.Contains("mando") || n.Contains("dualshock") || n.Contains("dualsense") || n.Contains("xbox") || n.Contains("joy-con")) return 4;
         if (n.Contains("headset") || n.Contains("headphone") || n.Contains("cascos") || n.Contains("auricular") || n.Contains("buds") || n.Contains("airpods") || n.Contains("arctis") || n.Contains("wh-") || n.Contains("wf-") || n.Contains("earbuds")) return 3;
         if (n.Contains("keyboard") || n.Contains("teclado") || n.Contains("ajazz") || n.Contains("keychron") || n.Contains("bt-1")) return 2;
         if (n.Contains("mouse") || n.Contains("raton") || n.Contains("ratón") || n.Contains("g502") || n.Contains("logi") || n.Contains("mx ")) return 1;
@@ -504,6 +680,15 @@ class App : ApplicationContext
             if (!item.Connected) { var pc = ParentConnected(id); if (pc.HasValue) item.Connected = pc.Value; }
             var ch = Prop(inst, Charging); if (ch != null && ch.Length > 0) item.Charging = ch[0] != 0;
             items.Add(item);
+        }
+        // mandos (un Xbox por Bluetooth ya puede venir de la lectura anterior: no duplicarlo)
+        bool btXbox = items.Exists(x => x.Name.ToLowerInvariant().Contains("xbox"));
+        foreach (var p in Pads.Read())
+        {
+            if (p.Pad >= 0 && btXbox) continue;
+            string n = p.Name; int k = 2;
+            while (items.Exists(x => x.Name == p.Name)) p.Name = n + " " + k++;
+            items.Add(p);
         }
         lastRefresh = DateTime.Now;
 
@@ -603,7 +788,7 @@ class App : ApplicationContext
     // iconos de la fuente del sistema Segoe Fluent Icons (Windows 11) o Segoe MDL2 Assets (Windows 10)
     static GraphicsPath IconPath(int kind, float cx, float cy, float size)
     {
-        string ch = kind == 1 ? "" : kind == 2 ? "" : kind == 3 ? "" : ""; // raton, teclado, auriculares, bluetooth
+        string ch = kind == 1 ? "" : kind == 2 ? "" : kind == 3 ? "" : kind == 4 ? "" : ""; // raton, teclado, auriculares, mando, bluetooth
         var p = new GraphicsPath();
         using (var ff = Fam("Segoe Fluent Icons", "Segoe MDL2 Assets")) p.AddString(ch, ff, 0, 100f, PointF.Empty, StringFormat.GenericTypographic);
         CenterPath(p, cx, cy, size);
@@ -755,8 +940,8 @@ class App : ApplicationContext
                 using (var b = new SolidBrush(Color.FromArgb(245, 250, 255))) g.DrawString(it.Name, fName, b, nr, sf);
 
                 // etiqueta de tipo + icono
-                string[] tipos = ES ? new[] { "DISPOSITIVO", "RATÓN", "TECLADO", "AUDIO" } : new[] { "DEVICE", "MOUSE", "KEYBOARD", "AUDIO" };
-                string tipo = tipos[Math.Max(0, Math.Min(3, it.Kind))];
+                string[] tipos = ES ? new[] { "DISPOSITIVO", "RATÓN", "TECLADO", "AUDIO", "MANDO" } : new[] { "DEVICE", "MOUSE", "KEYBOARD", "AUDIO", "GAMEPAD" };
+                string tipo = tipos[Math.Max(0, Math.Min(4, it.Kind))];
                 float tw = g.MeasureString(tipo, fSm, 200, StringFormat.GenericTypographic).Width;
                 using (var p = new Pen(A(Mag, 220), 1f)) g.DrawRectangle(p, 16, 60, tw + 12, 15);
                 using (var b = new SolidBrush(Mag)) g.DrawString(tipo, fSm, b, 22, 63, StringFormat.GenericTypographic);
@@ -821,6 +1006,14 @@ class App : ApplicationContext
     // lectura ligera de un solo dispositivo (sin redibujar el widget)
     void UpdateItem(Item it)
     {
+        if (it.Hid != null || it.Pad >= 0)
+        {
+            int old = it.Pct;
+            bool ok = Pads.Update(it);
+            if (ok != it.Connected || it.Pct != old) dirty = true;
+            it.Connected = ok;
+            return;
+        }
         uint inst;
         if (Native.CM_Locate_DevNodeW(out inst, it.Id, 0) != 0) return;
         var b = Prop(inst, Battery);

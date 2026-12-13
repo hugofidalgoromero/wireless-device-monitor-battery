@@ -4,7 +4,7 @@
 
 **English** · [Español](README.es.md)
 
-Battery level of your Bluetooth devices (mouse, keyboard, headset…) right on the Windows taskbar.
+Battery level of your Bluetooth devices (mouse, keyboard, headset, controller…) right on the Windows taskbar.
 
 ![widget](docs/widget.png)
 
@@ -20,7 +20,7 @@ Hover over a device to open a panel with its details:
 - **Crisp icons:** icons and text are drawn as vectors, sharp on 4K / high-DPI screens.
 - **Hover panel:** device name, type, status (online/offline), power level, charging state, link type, Bluetooth address and power source.
 - **Level colors:** cyan, yellow (≤ 50 %), red (≤ 20 %), green while charging.
-- **Finds devices on its own:** automatically shows any Bluetooth device whose battery Windows can read. Works with light and dark themes.
+- **Finds devices on its own:** automatically shows any Bluetooth device whose battery Windows can read, plus PlayStation (DualShock 4, DualSense) and Xbox controllers. Works with light and dark themes.
 - **Bilingual:** the interface follows your Windows language (Spanish or English). Force it with `--lang en` or `--lang es`.
 
 ## Usage
@@ -52,6 +52,8 @@ or directly:
 
 - Reads the battery property Windows exposes for every Bluetooth device
   (`{104EA319-6EE2-4701-BD47-8DDBF425BBE5}`, pid 2) through the `CfgMgr32` API, without PowerShell or WMI.
+- PlayStation controllers (USB or Bluetooth): reads the battery byte from the controller's own HID input report.
+  Xbox controllers: `XInputGetBatteryInformation`.
 - Draws the widget as a transparent layered window (`UpdateLayeredWindow`) re-parented to `Shell_TrayWnd`.
 - The panel is a second transparent window that fades in.
 
@@ -59,6 +61,9 @@ or directly:
 
 - Only devices whose battery Windows can read over Bluetooth are shown. Devices that use a vendor-specific USB receiver
   (some Logitech, Razer, SteelSeries, Corsair…) will not appear.
+- Over Bluetooth, PlayStation controllers start in a basic mode without battery data; the widget switches them to full
+  mode (as Steam and DS4Windows do). If a tool like HidHide hides the controller, it will not appear.
+- Xbox controllers via XInput only report 4 levels (empty, low, medium, full), so the percentage is approximate.
 - Bluetooth LE devices report their battery when it changes, not on request; the value shown is the last one they reported.
 - Designed for Windows 11 (centered taskbar). Windows 10 may need position tweaks.
 - Multi-monitor: the widget appears on every taskbar. On secondary monitors (Windows 11) the clock width is estimated, so the position may be a few pixels off.

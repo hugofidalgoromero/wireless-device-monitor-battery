@@ -4,7 +4,7 @@
 
 [English](README.md) · **Español**
 
-Batería de tus dispositivos Bluetooth (ratón, teclado, auriculares…) en la barra de tareas de Windows.
+Batería de tus dispositivos Bluetooth (ratón, teclado, auriculares, mandos…) en la barra de tareas de Windows.
 
 ![widget](docs/widget.png)
 
@@ -20,7 +20,7 @@ Al pasar el cursor por encima de un dispositivo se abre un panel con su informac
 - **Iconos nítidos:** los iconos y el texto se dibujan como vectores, sin borrosidad en pantallas 4K / alto DPI.
 - **Panel al pasar el cursor:** nombre, tipo de dispositivo, estado (online/offline), nivel de energía, si está cargando, tipo de enlace, dirección Bluetooth y fuente de energía.
 - **Colores por nivel:** cian, amarillo (≤ 50 %), rojo (≤ 20 %), verde si está cargando.
-- **Detecta dispositivos solo:** muestra automáticamente cualquier dispositivo Bluetooth cuya batería lea Windows. Compatible con tema claro y oscuro.
+- **Detecta dispositivos solo:** muestra automáticamente cualquier dispositivo Bluetooth cuya batería lea Windows, además de mandos de PlayStation (DualShock 4, DualSense) y Xbox. Compatible con tema claro y oscuro.
 - **Bilingüe:** la interfaz sigue el idioma de Windows (español o inglés). Puedes forzarlo con `--lang es` o `--lang en`.
 
 ## Uso
@@ -52,6 +52,8 @@ o directamente:
 
 - Lee la propiedad de batería que Windows expone para cada dispositivo Bluetooth
   (`{104EA319-6EE2-4701-BD47-8DDBF425BBE5}`, pid 2) con la API `CfgMgr32`, sin usar PowerShell ni WMI.
+- Mandos de PlayStation (USB o Bluetooth): lee el byte de batería del propio informe de entrada HID del mando.
+  Mandos Xbox: `XInputGetBatteryInformation`.
 - Dibuja el widget con una ventana *layered* transparente (`UpdateLayeredWindow`) y la convierte en hija de `Shell_TrayWnd`.
 - El panel es otra ventana transparente que aparece con un fundido corto.
 
@@ -59,6 +61,9 @@ o directamente:
 
 - Solo aparecen dispositivos cuya batería Windows lea por Bluetooth. Los que usan un receptor USB propio del fabricante
   (algunos Logitech, Razer, SteelSeries, Corsair…) no se muestran.
+- Por Bluetooth los mandos de PlayStation arrancan en un modo básico sin datos de batería; el widget los pasa al modo
+  completo (como hacen Steam o DS4Windows). Si una herramienta como HidHide oculta el mando, no aparecerá.
+- Los mandos Xbox por XInput solo indican 4 niveles (vacía, baja, media, llena), así que el porcentaje es aproximado.
 - Los dispositivos Bluetooth LE informan de su batería cuando cambia, no a petición; el valor mostrado es el último que reportaron.
 - Pensado para Windows 11 (barra de tareas centrada). En Windows 10 puede requerir ajustes de posición.
 - Multi-monitor: el widget aparece en todas las barras de tareas. En monitores secundarios (Windows 11) el ancho del reloj se estima, así que la posición puede variar unos píxeles.

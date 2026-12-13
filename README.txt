@@ -3,7 +3,7 @@ WIRELESS DEVICE MONITOR BATTERY
 
 EN
 --
-Shows the battery level of your Bluetooth devices (mouse, keyboard, headset...)
+Shows the battery level of your Bluetooth devices (mouse, keyboard, headset, controller...)
 next to the Windows tray. ~30 KB, about 1 MB of RAM, no installer, no dependencies.
 
 1. Extract this folder somewhere permanent (e.g. Documents). Do not move it later.
@@ -23,11 +23,12 @@ Notes
   (src\WirelessDeviceMonitorBattery.cs) with the compiler that ships with Windows.
 - Only devices whose battery Windows reads over Bluetooth are shown. Devices with
   a vendor-specific USB receiver (Logitech, Razer, SteelSeries...) will not appear.
+- PlayStation (DualShock 4, DualSense) and Xbox controllers are also supported.
 - Works on Windows 10 and 11 (designed for 11).
 
 ES
 --
-Muestra la bateria de tus dispositivos Bluetooth (raton, teclado, auriculares...)
+Muestra la bateria de tus dispositivos Bluetooth (raton, teclado, auriculares, mandos...)
 junto a la bandeja de Windows. ~30 KB, ~1 MB de RAM, sin instalador ni dependencias.
 
 1. Descomprime esta carpeta donde quieras dejarla (p. ej. Documentos). No la muevas despues.
@@ -47,6 +48,7 @@ Avisos
   (src\WirelessDeviceMonitorBattery.cs) con el compilador que ya trae Windows.
 - Solo aparecen dispositivos cuya bateria Windows lea por Bluetooth. Los que usan
   receptor USB propio (Logitech, Razer, SteelSeries...) no se muestran.
+- Tambien admite mandos de PlayStation (DualShock 4, DualSense) y Xbox.
 - Funciona en Windows 10 y 11 (pensado para 11).
 
 MIT License - https://github.com/hugofidalgoromero/wireless-device-monitor-battery
